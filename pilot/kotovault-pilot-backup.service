@@ -1,0 +1,16 @@
+[Unit]
+Description=Pull one encrypted KotoVault pilot export
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=kotovault-pilot
+EnvironmentFile=/etc/kotovault-pilot/reserve.env
+StateDirectory=kotovault-pilot
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/kotovault-pilot/backup_agent.py --pilot --endpoint ${KOTO_EXPORT_ENDPOINT} --ca-file /etc/kotovault-pilot/api-ca.pem --token-file /etc/kotovault-pilot/export-token --vault-id ${KOTO_VAULT_ID} --destination /var/lib/kotovault-pilot/history
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

@@ -1,0 +1,13 @@
+[Unit]
+Description=Check KotoVault pilot backup integrity and freshness
+
+[Service]
+Type=oneshot
+User=kotovault-pilot
+EnvironmentFile=/etc/kotovault-pilot/reserve.env
+ExecStart=/usr/bin/python3 /opt/kotovault-pilot/backup_health.py --history /var/lib/kotovault-pilot/history --vault-id ${KOTO_VAULT_ID}
+TimeoutStartSec=20s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

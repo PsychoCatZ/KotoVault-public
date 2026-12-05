@@ -1,0 +1,20 @@
+[Unit]
+Description=KotoVault pilot API and etcd member
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=kotovault-pilot
+EnvironmentFile=/etc/kotovault-pilot/node.env
+StateDirectory=kotovault-pilot
+UMask=0077
+ExecStart=/opt/kotovault-pilot/kotovault -pilot -name ${KOTO_NAME} -dir /var/lib/kotovault-pilot/member -api ${KOTO_API} -peer ${KOTO_PEER} -etcd ${KOTO_ETCD} -peers ${KOTO_PEERS} -endpoints ${KOTO_ENDPOINTS} -cluster-token ${KOTO_CLUSTER_TOKEN} -tls-dir /etc/kotovault-pilot/tls -vault-id ${KOTO_VAULT_ID} -backup-auth-file /etc/kotovault-pilot/backup-digests
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

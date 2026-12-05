@@ -1,0 +1,20 @@
+{
+  "profile": "kotovault-pilot",
+  "vaultId": "REPLACE_WITH_NEW_PILOT_VAULT_ID",
+  "clusterToken": "REPLACE_WITH_NEW_PILOT_CLUSTER_TOKEN",
+  "clientEndpoints": [
+    "https://kv-a.example.invalid:8443",
+    "https://kv-b.example.invalid:8443",
+    "https://kv-c.example.invalid:8443"
+  ],
+  "nodes": [
+    {"role": "A", "name": "a", "sshAlias": "example-a", "meshIPExample": "10.42.0.11"},
+    {"role": "B", "name": "b", "sshAlias": "example-b", "meshIPExample": "10.42.0.12"},
+    {"role": "C", "name": "c", "sshAlias": "example-c", "meshIPExample": "10.42.0.13"}
+  ],
+  "ports": {"api": 8443, "etcdClient": 23791, "etcdPeer": 23801},
+  "reserves": [
+    {"role": "R1", "sshAlias": "example-r1", "endpoint": "https://kv-a.example.invalid:8443", "minuteUTC": 5},
+    {"role": "R2", "sshAlias": "example-r2", "endpoint": "https://kv-b.example.invalid:8443", "minuteUTC": 25}
+  ]
+}

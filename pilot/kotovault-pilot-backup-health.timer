@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the KotoVault pilot backup every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

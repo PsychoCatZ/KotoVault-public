@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly KotoVault pilot export for R2
+
+[Timer]
+OnCalendar=*-*-* *:25:00 UTC
+Persistent=true
+Unit=kotovault-pilot-backup.service
+
+[Install]
+WantedBy=timers.target

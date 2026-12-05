@@ -1,0 +1,15 @@
+.koto-tools/
+.koto-stand/
+__pycache__/
+.venv/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+client/android/build/
+client/android/app/build/
