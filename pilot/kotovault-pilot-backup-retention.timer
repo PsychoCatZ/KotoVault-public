@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply KotoVault archive retention at minute 45 UTC
+
+[Timer]
+OnCalendar=*-*-* *:45:00 UTC
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

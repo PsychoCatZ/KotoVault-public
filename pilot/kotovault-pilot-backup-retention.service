@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply KotoVault archive retention
+
+[Service]
+Type=oneshot
+User=kotovault-pilot
+EnvironmentFile=/etc/kotovault-pilot/reserve.env
+StateDirectory=kotovault-pilot
+ExecStart=/usr/bin/python3 /opt/kotovault-pilot/backup_retention.py --history /var/lib/kotovault-pilot/history --vault-id ${KOTO_VAULT_ID} --apply
+TimeoutStartSec=45s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

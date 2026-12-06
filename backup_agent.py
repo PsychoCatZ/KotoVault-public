@@ -1,22 +1,30 @@
 """Pull or validate a KotoVault loopback-stand archive."""
 import argparse
 import base64
+import errno
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import socket
 import ssl
+import sys
 import tempfile
+import time
 from datetime import datetime, timezone
+from http.client import IncompleteRead
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 EXPORT_LIMIT = 1024 * 1024
 ARCHIVE_LIMIT = 2 * EXPORT_LIMIT
+RETRY_DELAYS = (2, 5)
+TRANSIENT_ERRNOS = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, socket.EAI_AGAIN}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -37,6 +45,29 @@ def export_metadata(payload, vault_id):
     return export
 
 
+def download_export(opener, request):
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            with opener.open(request, timeout=7) as reply:
+                payload = reply.read(EXPORT_LIMIT + 1)
+                if reply.length and len(payload) <= EXPORT_LIMIT:
+                    raise IncompleteRead(payload, reply.length)
+                return payload
+        except HTTPError as error:
+            error.close()
+            if delay is None or error.code not in (502, 503, 504):
+                raise
+        except (URLError, ConnectionError, TimeoutError, IncompleteRead) as error:
+            cause = error.reason if isinstance(error, URLError) else error
+            transient = isinstance(cause, (ConnectionError, TimeoutError, IncompleteRead)) or (
+                isinstance(cause, OSError) and cause.errno in TRANSIENT_ERRNOS
+            )
+            if delay is None or not transient:
+                raise
+        print(f"Temporary KotoVault export failure. Retrying in {delay}s.", file=sys.stderr)
+        time.sleep(delay)
+
+
 def pull(endpoint, token_file, vault_id, destination, ca_file=None, *, pilot=False):
     url = urlsplit(endpoint)
     expected_scheme = "https" if ca_file else "http"
@@ -53,11 +84,10 @@ def pull(endpoint, token_file, vault_id, destination, ca_file=None, *, pilot=Fal
     if ca_file:
         handlers.append(HTTPSHandler(context=ssl.create_default_context(cafile=ca_file)))
     opener = build_opener(*handlers)
-    with opener.open(Request(
+    payload = download_export(opener, Request(
         endpoint.rstrip("/") + "/v1/backup/export",
         headers={"Authorization": f"Bearer {token}"},
-    ), timeout=7) as reply:
-        payload = reply.read(EXPORT_LIMIT + 1)
+    ))
     export = export_metadata(payload, vault_id)
     now = datetime.now(timezone.utc)
     archive = {
