@@ -12,6 +12,14 @@ from backup_agent import ARCHIVE_LIMIT, verified_payload
 ARCHIVE_NAME = re.compile(r"\d{8}T\d{12}Z-r[1-9]\d*-[0-9a-f]{16}\.json")
 
 
+def archive_identity(info):
+    # Reading an archive can update atime without changing the file.
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+        info.st_uid, info.st_gid, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
 def plan(history, vault, now):
     day = now.replace(hour=0, minute=0, second=0, microsecond=0)
     hour = now.replace(minute=0, second=0, microsecond=0)
@@ -25,8 +33,8 @@ def plan(history, vault, now):
     keep, remove, review, usable = [], [], [], []
     for path in sorted(history.glob("*.json"), reverse=True):
         try:
-            identity = path.lstat()
-            if not stat.S_ISREG(identity.st_mode) or not ARCHIVE_NAME.fullmatch(path.name):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or not ARCHIVE_NAME.fullmatch(path.name):
                 raise ValueError("unexpected archive path")
             verified_payload(path, vault)
             with path.open("rb") as stream:
@@ -36,7 +44,7 @@ def plan(history, vault, now):
             stamp = stamp.astimezone(timezone.utc)
             if not path.name.startswith(stamp.strftime("%Y%m%dT%H%M%S%fZ-")):
                 raise ValueError("filename timestamp differs from metadata")
-            usable.append((stamp, path, identity))
+            usable.append((stamp, path, archive_identity(info)))
         except (ValueError, KeyError, TypeError, OSError):
             review.append(path.name)
     for index, (stamp, path, identity) in enumerate(sorted(usable, reverse=True)):
@@ -73,7 +81,7 @@ def main():
             raise RuntimeError("archive selection changed or no usable copy remains")
         for name in names:
             path, identity = candidates[name]
-            if path.lstat() != identity:
+            if archive_identity(path.lstat()) != identity:
                 raise RuntimeError("archive changed during retention planning")
         for name in names:
             candidates[name][0].unlink()

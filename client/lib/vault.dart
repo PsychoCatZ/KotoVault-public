@@ -15,6 +15,7 @@ const standUrls = String.fromEnvironment(
 const standVaultId = String.fromEnvironment('KOTO_VAULT_ID');
 const standTrust = String.fromEnvironment('KOTO_TLS_CA_PEM_B64');
 const pilotProfile = bool.fromEnvironment('KOTO_PILOT');
+const rehearsalProfile = bool.fromEnvironment('KOTO_REHEARSAL');
 const _standBuild =
     !bool.fromEnvironment('dart.vm.product') &&
     !bool.fromEnvironment('dart.vm.profile');
@@ -75,7 +76,8 @@ class VaultTlsException extends VaultException {
 }
 
 class VaultSetup {
-  const VaultSetup._(this.recoveryKey, this._requestBody);
+  const VaultSetup._(this.recoveryKey, this._requestBody, [this._session]);
+  final int? _session;
 
   final String recoveryKey;
   final Uint8List _requestBody;
@@ -135,7 +137,9 @@ List<Uri> _standEndpoints(String addresses, bool tls) {
       .split(',')
       .map((part) => Uri.parse(part.trim()))
       .toList();
-  if ((pilotProfile ? !tls || endpoints.length != 3 : !_standBuild) ||
+  final namedProfile = pilotProfile || rehearsalProfile;
+  if ((pilotProfile && rehearsalProfile) ||
+      (namedProfile ? !tls || endpoints.length != 3 : !_standBuild) ||
       endpoints.length > 3 ||
       endpoints.any(
         (endpoint) =>
@@ -155,6 +159,8 @@ List<Uri> _standEndpoints(String addresses, bool tls) {
     throw VaultException(
       pilotProfile
           ? 'Для пилота нужны три разных HTTPS-адреса и доверенный сертификат.'
+          : rehearsalProfile
+          ? 'Для Rehearsal нужны три разных локальных HTTPS-адреса и доверенный сертификат.'
           : 'Для стенда нужны разные локальные адреса и отладочная сборка.',
     );
   }
@@ -171,18 +177,22 @@ class VaultClient {
     String endpoints,
     String vaultId, {
     String trust = standTrust,
+    this._connectionFactory,
   }) : _endpoints = _standEndpoints(endpoints, trust.isNotEmpty),
        _vaultId = _fromHex(vaultId),
        _trust = trust;
 
-  static HttpClient _standHttp(String trust) {
+  HttpClient _standHttp(String trust) {
     final context = SecurityContext(withTrustedRoots: false);
     if (trust.isNotEmpty) {
       context.setTrustedCertificatesBytes(base64Decode(trust));
     }
-    return HttpClient(context: context)
+    final client = HttpClient(context: context)
       ..connectionTimeout = const Duration(seconds: 3)
       ..findProxy = ((_) => 'DIRECT');
+    final factory = _connectionFactory;
+    if (factory != null) client.connectionFactory = factory;
+    return client;
   }
 
   final SodiumSumo _sodium;
@@ -190,6 +200,8 @@ class VaultClient {
   int _preferred = 0;
   final Uint8List _vaultId;
   final String _trust;
+  final Future<ConnectionTask<Socket>> Function(Uri, String?, int?)?
+  _connectionFactory;
   HttpClient? _http;
   int _sessionEpoch = 0;
   bool _closed = false;
@@ -427,6 +439,63 @@ class VaultClient {
     }
   }
 
+  Future<VaultSetup> prepareMasterChange(
+    String currentPassword,
+    String newPassword,
+  ) async {
+    if (!unlocked) throw StateError('Vault is locked');
+    _validateNewMaster(newPassword);
+    if (newPassword == currentPassword) {
+      throw const VaultException('Задай другой мастер-пароль.');
+    }
+    final epoch = _sessionEpoch;
+    final wire = await _request('/v1/vault');
+    _checkSession(epoch);
+    final envelope = _json(base64Decode(wire['manifest'] as String));
+    final currentKey = _passwordKey(
+      currentPassword,
+      base64Decode(envelope['salt'] as String),
+    );
+    late final SecureKey root;
+    try {
+      root = _openRoot(currentKey, 'master', envelope);
+    } on SodiumException {
+      throw const VaultException('Текущий мастер-пароль не подошёл.');
+    } finally {
+      currentKey.dispose();
+    }
+    final recovery = _sodium.secureRandom(32);
+    try {
+      final current = _decode(wire, root);
+      final updated = _rewrap(current, root, newPassword, recovery: recovery);
+      return VaultSetup._(
+        recovery.runUnlockedSync(_hex),
+        _wrapRequest(current.revision, updated.bundleBytes),
+        epoch,
+      );
+    } finally {
+      root.dispose();
+      recovery.dispose();
+    }
+  }
+
+  Future<void> finishMasterChange(VaultSetup change, String copiedKey) async {
+    if (!unlocked || change._session != _sessionEpoch) {
+      throw const VaultException('Начни смену мастер-пароля заново.');
+    }
+    if (copiedKey.trim().toLowerCase() != change.recoveryKey) {
+      throw const VaultException('Ключ не совпадает. Сверь сохранённую копию.');
+    }
+    try {
+      await _request('/v1/vault', method: 'PUT', body: change._requestBody);
+    } on _RevisionConflict {
+      throw const VaultException(
+        'Хранилище изменилось. Отмени и начни смену мастер-пароля заново.',
+      );
+    }
+    lock();
+  }
+
   String _wrapRoot(SecureKey root, SecureKey wrapper, String purpose) =>
       base64Encode(
         root.runUnlockedSync(
@@ -484,8 +553,13 @@ class VaultClient {
     }
   }
 
-  Future<void> unlock(String password) async {
+  Future<void> unlock(
+    String password, {
+    Future<void> Function(Uint8List key)? enrollBiometric,
+  }) async {
+    final epoch = _sessionEpoch;
     final wire = await _request('/v1/vault');
+    _checkSession(epoch);
     final bundle = _json(base64Decode(wire['manifest'] as String));
     final key = _passwordKey(password, base64Decode(bundle['salt'] as String));
     try {
@@ -496,6 +570,37 @@ class VaultClient {
         root.dispose();
         rethrow;
       }
+      if (enrollBiometric != null) {
+        final keyBytes = key.runUnlockedSync(Uint8List.fromList);
+        try {
+          await enrollBiometric(keyBytes);
+        } finally {
+          keyBytes.fillRange(0, keyBytes.length, 0);
+        }
+      }
+    } finally {
+      key.dispose();
+    }
+  }
+
+  Future<void> unlockWithBiometric(String phrase, Uint8List keyBytes) async {
+    await login(phrase);
+    final epoch = _sessionEpoch;
+    final key = _sodium.secureCopy(keyBytes);
+    try {
+      final wire = await _request('/v1/vault');
+      _checkSession(epoch);
+      final bundle = _json(base64Decode(wire['manifest'] as String));
+      final root = _openRoot(key, 'master', bundle);
+      try {
+        _setUnlocked(root, _decode(wire, root));
+      } catch (_) {
+        root.dispose();
+        rethrow;
+      }
+    } catch (_) {
+      if (epoch == _sessionEpoch) lock();
+      rethrow;
     } finally {
       key.dispose();
     }
@@ -531,6 +636,49 @@ class VaultClient {
     _snapshot = snapshot;
   }
 
+  Uint8List _wrapRequest(int revision, Uint8List data) => _jsonBytes({
+    'id': _hex(_sodium.randombytes.buf(16)),
+    'base': revision,
+    'manifest': base64Encode(data),
+  });
+
+  _Snapshot _rewrap(
+    _Snapshot current,
+    SecureKey root,
+    String password, {
+    SecureKey? recovery,
+  }) {
+    final salt = _sodium.randombytes.buf(16);
+    final key = _passwordKey(password, salt);
+    final manifestKey = _subkey(root, 1);
+    try {
+      final manifest = {
+        ...current.manifest,
+        'sequence': (current.manifest['sequence'] as int) + 1,
+        'previous': _sha(current.bundleBytes),
+      };
+      final updated = {
+        ...current.bundle,
+        'salt': base64Encode(salt),
+        'master': _wrapRoot(root, key, 'master'),
+        if (recovery != null) 'recovery': _wrapRoot(root, recovery, 'recovery'),
+        'manifest': base64Encode(
+          _seal(manifestKey, ascii.encode('manifest'), _jsonBytes(manifest)),
+        ),
+      };
+      return _Snapshot(
+        current.revision,
+        _jsonBytes(updated),
+        updated,
+        manifest,
+        current.entries,
+      );
+    } finally {
+      key.dispose();
+      manifestKey.dispose();
+    }
+  }
+
   Future<void> recover(String recoveryHex, String newPassword) async {
     _validateNewMaster(newPassword);
     late final Uint8List recoveryBytes;
@@ -550,46 +698,20 @@ class VaultClient {
       final root = _openRoot(recovery, 'recovery', envelope);
       pendingRoot = root;
       final current = _decode(wire, root);
-      final salt = _sodium.randombytes.buf(16);
-      final key = _passwordKey(newPassword, salt);
-      final manifestKey = _subkey(root, 1);
-      final manifest = {
-        ...current.manifest,
-        'sequence': (current.manifest['sequence'] as int) + 1,
-        'previous': _sha(current.bundleBytes),
-      };
-      late final Json updated;
-      try {
-        updated = {
-          ...envelope,
-          'salt': base64Encode(salt),
-          'master': _wrapRoot(root, key, 'master'),
-          'manifest': base64Encode(
-            _seal(manifestKey, ascii.encode('manifest'), _jsonBytes(manifest)),
-          ),
-        };
-      } finally {
-        key.dispose();
-        manifestKey.dispose();
-      }
-      final data = _jsonBytes(updated);
+      final updated = _rewrap(current, root, newPassword);
       final receipt = await _request(
         '/v1/vault',
         method: 'PUT',
-        body: _jsonBytes({
-          'id': _hex(_sodium.randombytes.buf(16)),
-          'base': current.revision,
-          'manifest': base64Encode(data),
-        }),
+        body: _wrapRequest(current.revision, updated.bundleBytes),
       );
       _setUnlocked(
         root,
         _Snapshot(
           receipt['revision'] as int,
-          data,
-          updated,
-          manifest,
-          current.entries,
+          updated.bundleBytes,
+          updated.bundle,
+          updated.manifest,
+          updated.entries,
         ),
       );
       pendingRoot = null;

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -39,6 +40,16 @@ func snapshotFromTransaction(tx *client.TxnResponse) snapshot {
 		result.Records[strings.TrimPrefix(string(row.Key), prefix+"records/")] = row.Value
 	}
 	return result
+}
+
+func fitsBackup(state snapshot) bool {
+	if len(state.Records) > backupRecordLimit {
+		return false
+	}
+	// Budget for the longest possible etcd revision and any valid vault ID.
+	state.Revision = math.MaxInt64
+	payload, err := json.Marshal(vaultExport{backupFormat, strings.Repeat("0", 32), state})
+	return err == nil && len(payload) <= backupLimit
 }
 
 func backupExport(db *client.Client, vaultID, authFile string) (http.HandlerFunc, error) {

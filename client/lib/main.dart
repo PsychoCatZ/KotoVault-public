@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -47,6 +49,10 @@ class _KotoVaultAppState extends State<KotoVaultApp>
   static const _capture = MethodChannel('kotovault/window_capture');
   static const _lifecycle = MethodChannel('kotovault/lifecycle');
   static const _clipboard = MethodChannel('kotovault/secret_clipboard');
+  static const _biometrics = MethodChannel('kotovault/rehearsal_biometrics');
+  bool _biometricAvailable = false;
+  bool _biometricReady = false;
+  Uint8List? _biometricEnrollmentPhrase;
   bool _clipboardUsed = false;
   final _pass = TextEditingController();
   final _newMaster = TextEditingController();
@@ -59,6 +65,7 @@ class _KotoVaultAppState extends State<KotoVaultApp>
   bool _stale = false;
   bool _recovering = false;
   VaultSetup? _setup;
+  bool _changingMaster = false;
   bool _confirmSetup = false;
   bool _captureExcluded = false;
   String? _status;
@@ -84,6 +91,112 @@ class _KotoVaultAppState extends State<KotoVaultApp>
     }
     _recordActivity();
     _scheduleRefresh();
+    if (Platform.isAndroid &&
+        (rehearsalProfile ||
+            (pilotProfile &&
+                const bool.fromEnvironment('KOTO_PILOT_BIOMETRICS')))) {
+      unawaited(_checkBiometricAvailability());
+    }
+  }
+
+  Future<void> _checkBiometricAvailability() async {
+    try {
+      final status = await _biometrics.invokeMapMethod<String, bool>('status');
+      if (mounted) {
+        setState(() {
+          _biometricAvailable = status?['available'] == true;
+          _biometricReady = status?['ready'] == true;
+        });
+      }
+    } on PlatformException {
+      // Password unlock remains available.
+    } on MissingPluginException {
+      // Older Android versions have no rehearsal channel.
+    }
+  }
+
+  void _clearBiometricEnrollment() {
+    final phrase = _biometricEnrollmentPhrase;
+    phrase?.fillRange(0, phrase.length, 0);
+    _biometricEnrollmentPhrase = null;
+  }
+
+  Future<void> _forgetBiometrics() async {
+    _biometricReady = false;
+    try {
+      await _biometrics.invokeMethod<void>('clear');
+    } on PlatformException {
+      throw const VaultException('Не удалось удалить настройку отпечатка.');
+    }
+  }
+
+  Future<void> _startBiometricEnrollment(String phrase) async {
+    final epoch = _uiEpoch;
+    await _client.login(phrase);
+    if (mounted && epoch == _uiEpoch && !_client.needsSetup) {
+      _biometricEnrollmentPhrase = Uint8List.fromList(utf8.encode(phrase));
+    }
+  }
+
+  Future<void> _enableBiometricUnlock(String password) async {
+    final epoch = _uiEpoch;
+    await _client.unlock(
+      password,
+      enrollBiometric: (key) async {
+        final phrase = _biometricEnrollmentPhrase;
+        if (phrase == null) return;
+        final payload =
+            (BytesBuilder(copy: false)
+                  ..add(key)
+                  ..add(phrase))
+                .takeBytes();
+        _clearBiometricEnrollment();
+        try {
+          _biometricReady = false;
+          await _biometrics.invokeMethod<void>('enroll', payload);
+          if (mounted && epoch == _uiEpoch) _biometricReady = true;
+        } on PlatformException {
+          throw const VaultException(
+            'Отпечаток не включён. Мастер-пароль доступен.',
+          );
+        } finally {
+          payload.fillRange(0, payload.length, 0);
+        }
+      },
+    );
+  }
+
+  Future<void> _unlockWithBiometrics() async {
+    final epoch = _uiEpoch;
+    Uint8List? payload;
+    try {
+      payload = await _biometrics.invokeMethod<Uint8List>('open');
+      if (!mounted || epoch != _uiEpoch) return;
+      if (payload == null || payload.length <= 32) {
+        throw const FormatException('Invalid biometric session');
+      }
+      await _client.unlockWithBiometric(
+        utf8.decode(Uint8List.sublistView(payload, 32)),
+        Uint8List.sublistView(payload, 0, 32),
+      );
+    } on PlatformException catch (error) {
+      if (error.code == 'biometric_cancelled') return;
+      if (epoch == _uiEpoch) await _forgetBiometrics();
+      throw const VaultException(
+        'Отпечаток недоступен. Войди обычным способом.',
+      );
+    } on VaultUnavailable {
+      rethrow;
+    } on VaultTlsException {
+      rethrow;
+    } catch (_) {
+      if (epoch == _uiEpoch) await _forgetBiometrics();
+      throw const VaultException(
+        'Быстрый вход завершён. Войди обычным способом.',
+      );
+    } finally {
+      payload?.fillRange(0, payload.length, 0);
+    }
   }
 
   void _scheduleRefresh() {
@@ -275,6 +388,7 @@ class _KotoVaultAppState extends State<KotoVaultApp>
 
   Future<void> _lockVault({bool inactive = false, String? reason}) async {
     final epoch = ++_uiEpoch;
+    _clearBiometricEnrollment();
     _refreshTimer?.cancel();
     _refreshTimer = null;
     _refreshing = false;
@@ -298,6 +412,7 @@ class _KotoVaultAppState extends State<KotoVaultApp>
       _confirmMaster.clear();
       _recovering = false;
       _setup = null;
+      _changingMaster = false;
       _confirmSetup = false;
       _title.clear();
       _project.clear();
@@ -380,6 +495,7 @@ class _KotoVaultAppState extends State<KotoVaultApp>
 
   @override
   void dispose() {
+    _clearBiometricEnrollment();
     _refreshTimer?.cancel();
     unawaited(_clearClipboard());
     _idleTimer?.cancel();
@@ -413,7 +529,13 @@ class _KotoVaultAppState extends State<KotoVaultApp>
       children: [
         if (setup == null) ...[
           for (final (controller, label, key) in [
-            (_newMaster, 'Мастер-пароль', 'setup-master'),
+            if (_changingMaster)
+              (_pass, 'Текущий мастер-пароль', 'current-master'),
+            (
+              _newMaster,
+              _changingMaster ? 'Новый мастер-пароль' : 'Мастер-пароль',
+              'setup-master',
+            ),
             (_confirmMaster, 'Повтори мастер-пароль', 'setup-master-repeat'),
           ])
             Padding(
@@ -438,12 +560,18 @@ class _KotoVaultAppState extends State<KotoVaultApp>
                       setState(() => _status = 'Мастер-пароли не совпадают.');
                       return;
                     }
+                    final current = _pass.text;
+                    _pass.clear();
                     _newMaster.clear();
                     _confirmMaster.clear();
                     _act(() async {
-                      final setup = _client.prepareSetup(password);
+                      final epoch = _uiEpoch;
+                      final setup = _changingMaster
+                          ? await _client.prepareMasterChange(current, password)
+                          : _client.prepareSetup(password);
+                      if (!mounted || epoch != _uiEpoch) return;
                       await _setCaptureExcluded(true);
-                      if (mounted && _client.needsSetup) _setup = setup;
+                      if (mounted && epoch == _uiEpoch) _setup = setup;
                     });
                   },
             child: const Text('Выдать ключ восстановления'),
@@ -455,6 +583,18 @@ class _KotoVaultAppState extends State<KotoVaultApp>
           const SizedBox(height: 12),
           Text(setup.recoveryKey, key: const ValueKey('issued-recovery-key')),
           const SizedBox(height: 12),
+          if (Platform.isWindows) ...[
+            OutlinedButton(
+              onPressed: _busy
+                  ? null
+                  : () => _act(
+                      () => _copySecret(setup.recoveryKey),
+                      success: 'Ключ скопирован. Вставь его в защищённое место до очистки буфера.',
+                    ),
+              child: const Text('Скопировать ключ восстановления'),
+            ),
+            const SizedBox(height: 12),
+          ],
           FilledButton(
             onPressed: _busy
                 ? null
@@ -483,6 +623,14 @@ class _KotoVaultAppState extends State<KotoVaultApp>
                     final confirmation = _pass.text;
                     _pass.clear();
                     _act(() async {
+                      if (_changingMaster) {
+                        await _client.finishMasterChange(setup, confirmation);
+                        await _lockVault(
+                          reason:
+                              'Мастер-пароль и ключ обновлены. Войди заново.',
+                        );
+                        return;
+                      }
                       try {
                         await _client.finishSetup(setup, confirmation);
                       } finally {
@@ -493,7 +641,9 @@ class _KotoVaultAppState extends State<KotoVaultApp>
                       }
                     }, success: 'Хранилище настроено. Введи мастер-пароль.');
                   },
-            child: const Text('Завершить настройку'),
+            child: Text(
+              _changingMaster ? 'Сменить мастер-пароль' : 'Завершить настройку',
+            ),
           ),
           TextButton(
             onPressed: _busy
@@ -506,6 +656,24 @@ class _KotoVaultAppState extends State<KotoVaultApp>
             child: const Text('Показать ключ снова'),
           ),
         ],
+        if (_changingMaster)
+          TextButton(
+            onPressed: _busy
+                ? null
+                : () => _act(() async {
+                    setState(() {
+                      _setup = null;
+                      _confirmSetup = false;
+                      _changingMaster = false;
+                      _pass.clear();
+                      _newMaster.clear();
+                      _confirmMaster.clear();
+                    });
+                    await _clearClipboard();
+                    await _allowCaptureAfterRedraw();
+                  }),
+            child: const Text('Отменить смену мастер-пароля'),
+          ),
       ],
     );
   }
@@ -572,6 +740,7 @@ class _KotoVaultAppState extends State<KotoVaultApp>
                   return;
                 }
                 _pass.clear();
+                _clearBiometricEnrollment();
                 _act(
                   () => _client.signedIn
                       ? _client.unlock(input)
@@ -586,12 +755,52 @@ class _KotoVaultAppState extends State<KotoVaultApp>
               : 'Войти',
         ),
       ),
+      if (_biometricAvailable && !_recovering) ...[
+        if (_biometricReady) ...[
+          OutlinedButton(
+            onPressed: _busy ? null : () => _act(_unlockWithBiometrics),
+            child: const Text('Разблокировать по отпечатку'),
+          ),
+          TextButton(
+            onPressed: _busy ? null : () => _act(_forgetBiometrics),
+            child: const Text('Отключить отпечаток на этом телефоне'),
+          ),
+        ] else if (_biometricEnrollmentPhrase != null)
+          OutlinedButton(
+            onPressed: _busy
+                ? null
+                : () {
+                    final password = _pass.text;
+                    _pass.clear();
+                    _act(
+                      () => _enableBiometricUnlock(password),
+                      success: 'Разблокировка по отпечатку включена.',
+                    );
+                  },
+            child: const Text('Разблокировать и включить отпечаток'),
+          )
+        else if (!_client.signedIn)
+          OutlinedButton(
+            onPressed: _busy
+                ? null
+                : () {
+                    final phrase = _pass.text;
+                    _pass.clear();
+                    _act(
+                      () => _startBiometricEnrollment(phrase),
+                      success: 'Введи мастер-пароль, чтобы включить отпечаток.',
+                    );
+                  },
+            child: const Text('Войти и настроить отпечаток'),
+          ),
+      ],
       if (_client.signedIn)
         TextButton(
           onPressed: _busy
               ? null
               : () => setState(() {
                   _recovering = !_recovering;
+                  _clearBiometricEnrollment();
                   _pass.clear();
                   _newMaster.clear();
                   _confirmMaster.clear();
@@ -624,6 +833,15 @@ class _KotoVaultAppState extends State<KotoVaultApp>
               child: const Text('Обновить'),
             ),
           ],
+        ),
+        TextButton(
+          onPressed: _busy || _editing != null
+              ? null
+              : () => setState(() {
+                  _status = null;
+                  _changingMaster = true;
+                }),
+          child: const Text('Сменить мастер-пароль'),
         ),
         if (_stale)
           const Text(
@@ -843,7 +1061,9 @@ class _KotoVaultAppState extends State<KotoVaultApp>
                       padding: const EdgeInsets.only(bottom: 12),
                       child: Text(status, key: const ValueKey('status')),
                     ),
-                  _client.unlocked
+                  _changingMaster
+                      ? _firstSetup()
+                      : _client.unlocked
                       ? Builder(builder: _vault)
                       : _client.needsSetup
                       ? _firstSetup()

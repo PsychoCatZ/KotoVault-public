@@ -413,22 +413,54 @@ func (a vaultAPI) write(w http.ResponseWriter, r *http.Request) {
 	receipt := key + "/operations/" + request.ID
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
-	current, err := a.db.Get(ctx, key)
+	current, err := a.db.Txn(ctx).If(client.Compare(client.Version(key), ">", 0)).Then(
+		client.OpGet(manifestKey),
+		client.OpGet(prefix+"records/", client.WithPrefix(), client.WithLimit(backupRecordLimit+1)),
+		client.OpGet(key),
+		client.OpGet(receipt),
+	).Commit()
 	if err != nil {
 		unavailable(w)
 		return
 	}
-	if len(current.Kvs) != 1 {
+	if !current.Succeeded {
 		http.Error(w, "invalid session", 401)
+		return
+	}
+	sessionRow := current.Responses[2].GetResponseRange().Kvs[0]
+	if rows := current.Responses[3].GetResponseRange().Kvs; len(rows) == 1 {
+		if subtle.ConstantTimeCompare(rows[0].Value, hash[:]) == 1 {
+			send(w, 200, map[string]int64{"revision": rows[0].ModRevision})
+			return
+		}
+		http.Error(w, "operation ID already used", http.StatusConflict)
+		return
+	}
+	projected := snapshotFromTransaction(current)
+	if projected.Revision != request.Base {
+		http.Error(w, fmt.Sprintf("conflict at base revision %d", request.Base), http.StatusConflict)
+		return
+	}
+	// A legacy vault already above the limit can still be reduced by deletion.
+	legacyReduction := request.Delete && len(request.Manifest) <= len(projected.Manifest) && !fitsBackup(projected)
+	projected.Manifest = request.Manifest
+	if request.Delete {
+		delete(projected.Records, request.RecordID)
+	} else if !manifestOnly {
+		projected.Records[request.RecordID] = request.Record
+	}
+	if !legacyReduction && (current.Responses[1].GetResponseRange().More || !fitsBackup(projected)) {
+		http.Error(w, "vault exceeds backup capacity", http.StatusRequestEntityTooLarge)
 		return
 	}
 	ops := []client.Op{
 		client.OpPut(manifestKey, string(request.Manifest)),
-		client.OpPut(receipt, string(hash[:]), client.WithLease(client.LeaseID(current.Kvs[0].Lease))),
+		client.OpPut(receipt, string(hash[:]), client.WithLease(client.LeaseID(sessionRow.Lease))),
 	}
 	guards := []client.Cmp{
 		client.Compare(client.Version(key), ">", 0),
 		client.Compare(client.Version(receipt), "=", 0),
+		// Record mutations advance the manifest, binding the capacity check to this write.
 		client.Compare(client.ModRevision(manifestKey), "=", request.Base),
 	}
 	recordKey := prefix + "records/" + request.RecordID
